@@ -7,7 +7,8 @@ The repository provides a reproducible integration layer around [OmniCloudMask](
 - **Balkan-1 L1ORT** multispectral GeoTIFF products;
 - **Sentinel-2 L1C/L2A SAFE** products;
 - generation of categorical and binary cloud masks;
-- scene-level cloud statistics and keep/discard decisions;
+- operational cloud-mask post-processing;
+- scene-level cloud statistics and three-state processing decisions;
 - future integration with the crop detector.
 
 ## Output classes
@@ -18,13 +19,13 @@ The repository provides a reproducible integration layer around [OmniCloudMask](
 | `1` | Thick cloud |
 | `2` | Thin cloud |
 | `3` | Cloud shadow |
-| `255` | No-data in exported GeoTIFF masks |
+| `255` | No-data in exported categorical GeoTIFF masks |
 
-The derived `unusable` mask is the union of classes `1`, `2`, and `3`.
+The semantic model classes remain unchanged. The operational `unusable_mask.tif` is built from thick cloud, thin cloud and cloud shadow, then applies the project post-processing policy and finally includes invalid input pixels as unusable.
 
-## Frozen baseline
+## Frozen model baseline
 
-The validated baseline currently used by the project is:
+The validated model baseline currently used by the project is:
 
 - OmniCloudMask package: **1.7.1**
 - OmniCloudMask model: **V4**
@@ -36,6 +37,22 @@ The validated baseline currently used by the project is:
 - Balkan-1 resolution: `10 m`
 
 The upstream model weights are **not stored in this repository**. They are downloaded by OmniCloudMask on first use.
+
+## Operational alignment with the integrated ViTA branch
+
+The standalone detector now matches the integrated project cloud policy for the main cloud-mask semantics:
+
+- cloud shadow is included as unusable;
+- connected unusable regions smaller than `16` pixels are removed;
+- the remaining unusable mask is dilated by `2` pixels;
+- invalid input pixels are included in the final unusable mask;
+- unusable percentage is calculated over the complete analysis grid;
+- decision policy:
+  - `<= 30%` unusable -> `PROCESS`;
+  - `> 30%` and `< 60%` -> `PROCESS_CLEAR_AREAS`;
+  - `>= 60%` -> `REJECT`.
+
+This aligns the standalone scientific output/decision behavior with the official project branch while keeping the simpler standalone OmniCloudMask execution path. TensorRT, NVTX profiling, persistent model backends, checkpoint SHA verification and bounded-memory execution are intentionally separate deployment improvements.
 
 ## Installation
 
@@ -71,7 +88,8 @@ vita-cloud-detector balkan1 `
   --input "C:\path\to\3425_L1ORT.tif" `
   --output-dir ".\outputs\3425" `
   --resolution 10 `
-  --threshold 0.40
+  --process-max-unusable-percentage 30 `
+  --reject-min-unusable-percentage 60
 ```
 
 The Balkan-1 command:
@@ -80,8 +98,9 @@ The Balkan-1 command:
 2. reprojects the L1ORT product to a 10 m grid;
 3. applies strict no-data cleaning;
 4. runs OmniCloudMask V4;
-5. exports categorical and binary masks;
-6. reports class percentages and the scene decision.
+5. applies the aligned operational post-processing;
+6. exports categorical and binary masks;
+7. reports class percentages and the three-state scene decision.
 
 A reference raster can be supplied to force exact alignment with another product:
 
@@ -100,8 +119,7 @@ Run on a Sentinel-2 L1C or L2A SAFE product:
 vita-cloud-detector sentinel2 `
   --input "C:\path\to\S2_scene.SAFE" `
   --output-dir ".\outputs\sentinel2_scene" `
-  --resolution 10 `
-  --threshold 0.40
+  --resolution 10
 ```
 
 The Sentinel-2 adapter uses the official OmniCloudMask loader with:
@@ -114,12 +132,12 @@ The Sentinel-2 adapter uses the official OmniCloudMask loader with:
 
 Each run creates:
 
-- `cloud_classes.tif` — classes `0/1/2/3`, with `255` for no-data;
-- `unusable_mask.tif` — binary mask, `1 = cloud/thin cloud/shadow`;
+- `cloud_classes.tif` — semantic classes `0/1/2/3`, with `255` for no-data;
+- `unusable_mask.tif` — operational binary mask, `1 = unusable`, including invalid pixels;
 - `clear_mask.tif` — binary mask, `1 = clear and valid`;
 - `valid_mask.tif` — binary valid-footprint mask;
-- `summary.json` — percentages, configuration, runtime and decision;
-- `preview.png` — visual overlay when preview bands are available.
+- `summary.json` — class percentages, invalid/usable/unusable coverage, post-processing configuration, runtime and decision;
+- `preview.png` — visual semantic overlay when preview bands are available.
 
 ## Python API
 
@@ -130,10 +148,14 @@ from vita_cloud_detector import DetectorConfig, run_balkan1
 result = run_balkan1(
     input_path=Path(r"C:\data\3425_L1ORT.tif"),
     output_dir=Path(r"C:\outputs\3425"),
-    config=DetectorConfig(unusable_threshold=0.40),
+    config=DetectorConfig(
+        process_max_unusable_percentage=30.0,
+        reject_min_unusable_percentage=60.0,
+    ),
 )
 
 print(result.summary["decision"])
+print(result.summary["statistics"]["unusable_percentage"])
 print(result.paths.cloud_classes)
 ```
 
@@ -146,12 +168,11 @@ multispectral image
         ↓
 ViTA Cloud Detector
         ↓
-cloud classes + unusable mask + clear mask + valid mask
+semantic classes + unusable mask + clear mask + valid mask
         ↓
-if unusable >= threshold: discard
-else: crop detector
+PROCESS / PROCESS_CLEAR_AREAS / REJECT
         ↓
-crop percentage computed only on clear, valid pixels
+accepted clear areas continue downstream
 ```
 
 Cloud pixels should remain excluded through an explicit mask rather than being interpreted as ordinary black image content.
@@ -170,7 +191,7 @@ The zero-shot V4 benchmark showed strong transfer to Balkan-1, including thick c
 | 3283 | 0.8651 | 0.8190 | 0.9947 |
 | 3116 | 0.6932 | 0.8406 | 0.8125 |
 
-Clear-scene tests also showed very low false-positive rates. See [`docs/BALKAN1_BENCHMARK.md`](docs/BALKAN1_BENCHMARK.md) for details and annotation caveats.
+These benchmark figures describe the earlier labelled semantic evaluation and should not be interpreted as a new validation of the post-processing policy. See [`docs/BALKAN1_BENCHMARK.md`](docs/BALKAN1_BENCHMARK.md) for details and annotation caveats.
 
 ## Attribution
 
