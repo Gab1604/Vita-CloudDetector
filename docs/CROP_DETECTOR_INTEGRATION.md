@@ -1,6 +1,6 @@
 # Crop-detector integration contract
 
-This document defines the interface between ViTA Cloud Detector and the future crop detector.
+This document defines the interface between ViTA Cloud Detector and the downstream crop stage.
 
 ## Inputs
 
@@ -28,11 +28,21 @@ All raster outputs share the same CRS, transform, width and height.
 
 ### `unusable_mask.tif`
 
+This is the **operational** mask, not just the raw semantic union.
+
 | Value | Meaning |
 |---:|---|
 | 0 | Usable pixel |
-| 1 | Thick cloud, thin cloud or cloud shadow |
-| 255 | No-data |
+| 1 | Operationally unusable pixel |
+
+The mask is built in this order:
+
+1. thick cloud + thin cloud + cloud shadow;
+2. remove connected unusable regions smaller than 16 pixels;
+3. dilate the remaining mask by 2 pixels;
+4. include invalid input pixels as unusable.
+
+The GeoTIFF reserves `255` as its no-data metadata value, but invalid source pixels are deliberately represented as `1` in the operational unusable mask so that scene coverage and decisions match the integrated ViTA branch.
 
 ### `clear_mask.tif`
 
@@ -53,40 +63,50 @@ All raster outputs share the same CRS, transform, width and height.
 
 Contains:
 
-- per-class counts and fractions;
-- cloud-only fraction;
-- total unusable fraction;
-- keep/discard decision;
+- per-class counts and fractions over valid model pixels;
+- cloud and shadow percentages;
+- invalid percentage;
+- operational usable and unusable percentages over the complete analysis grid;
+- post-processing configuration;
+- three-state scene decision;
 - runtime configuration;
 - sensor and source metadata;
 - output paths.
 
 ## Decision logic
 
-Current provisional rule:
+The standalone repository now uses the same cloud-stage policy as the reviewed integrated branch:
 
 ```text
-unusable_fraction >= 0.40  -> discard scene
-unusable_fraction < 0.40   -> run crop detector
+unusable_percentage <= 30.0               -> PROCESS
+30.0 < unusable_percentage < 60.0         -> PROCESS_CLEAR_AREAS
+unusable_percentage >= 60.0               -> REJECT
 ```
 
-The 40% threshold is not final. A later policy may also consider the amount and spatial distribution of clear crop pixels.
+`unusable_percentage` is calculated as:
 
-## Crop detector requirements
+```text
+operational unusable pixels / all analysis-grid pixels * 100
+```
 
-The crop detector should receive:
+Because invalid pixels are included in the operational unusable mask, they contribute to this percentage.
+
+## Downstream requirements
+
+Downstream processing should receive:
 
 - the aligned source bands required by its model;
+- `unusable_mask.tif`;
 - `clear_mask.tif`;
-- `valid_mask.tif`.
+- `valid_mask.tif`;
+- the scene decision and percentages from `summary.json`.
 
-Cloud and shadow pixels should be excluded through an explicit mask. Replacing them with black values without also supplying a validity mask risks making the crop model interpret masked pixels as ordinary image content.
+Cloud, shadow and invalid pixels should be excluded through explicit masks. Replacing them with black values without also supplying validity information risks making a downstream model interpret masked pixels as ordinary image content.
 
-The crop percentage should be calculated only over clear, valid pixels:
+Eligible clear pixels can be expressed as:
 
 ```text
 eligible_pixels = valid_mask AND clear_mask
-crop_percentage = crop_pixels / eligible_pixels
 ```
 
 ## Phase-1 combined outputs
@@ -97,19 +117,8 @@ The integrated onboard stage should preserve:
 - binary unusable mask;
 - clear mask;
 - valid mask;
-- crop mask / crop probabilities;
 - per-class cloud percentages;
-- crop percentage over eligible pixels;
-- keep/discard/downlink decision;
+- invalid / usable / unusable percentages;
+- PROCESS / PROCESS_CLEAR_AREAS / REJECT decision;
 - CRS and geotransform;
 - configuration and model-version metadata.
-
-## Phase 2
-
-Ground processing should use only pixels satisfying:
-
-```text
-valid AND clear AND crop
-```
-
-Those pixels can then be used for NDVI, GNDVI, SAVI and crop-condition scoring.
