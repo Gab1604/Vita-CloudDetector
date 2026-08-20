@@ -20,10 +20,16 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--resolution", type=float, default=10.0)
     parser.add_argument(
-        "--threshold",
+        "--process-max-unusable-percentage",
         type=float,
-        default=0.40,
-        help="Discard scene when unusable fraction is greater than or equal to this value",
+        default=30.0,
+        help="PROCESS when unusable percentage is at or below this value",
+    )
+    parser.add_argument(
+        "--reject-min-unusable-percentage",
+        type=float,
+        default=60.0,
+        help="REJECT when unusable percentage is at or above this value",
     )
     parser.add_argument("--model-version", type=float, default=4.0)
     parser.add_argument("--patch-size", type=int, default=1000)
@@ -46,6 +52,13 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         default="fp32",
         choices=["fp32", "fp16", "bf16"],
     )
+    parser.add_argument("--dilation-pixels", type=int, default=2)
+    parser.add_argument("--minimum-region-pixels", type=int, default=16)
+    parser.add_argument(
+        "--exclude-shadow-as-unusable",
+        action="store_true",
+        help="Do not include cloud shadow in the operational unusable mask",
+    )
     parser.add_argument(
         "--no-preview",
         action="store_true",
@@ -56,7 +69,8 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 def _build_config(args: argparse.Namespace) -> DetectorConfig:
     return DetectorConfig(
         resolution=args.resolution,
-        unusable_threshold=args.threshold,
+        process_max_unusable_percentage=args.process_max_unusable_percentage,
+        reject_min_unusable_percentage=args.reject_min_unusable_percentage,
         model_version=args.model_version,
         patch_size=args.patch_size,
         patch_overlap=args.patch_overlap,
@@ -64,6 +78,9 @@ def _build_config(args: argparse.Namespace) -> DetectorConfig:
         inference_device=args.device,
         mosaic_device=args.mosaic_device,
         inference_dtype=args.dtype,
+        include_shadow_as_unusable=not args.exclude_shadow_as_unusable,
+        dilation_pixels=args.dilation_pixels,
+        minimum_region_pixels=args.minimum_region_pixels,
         export_preview=not args.no_preview,
     )
 
@@ -72,8 +89,11 @@ def _print_result(summary: dict) -> None:
     statistics = summary["statistics"]
     compact = {
         "decision": summary["decision"],
-        "unusable_fraction": statistics["unusable_fraction"],
-        "cloud_only_fraction": statistics["cloud_only_fraction"],
+        "unusable_percentage": statistics["unusable_percentage"],
+        "usable_percentage": statistics["usable_percentage"],
+        "invalid_percentage": statistics["invalid_percentage"],
+        "cloud_percentage": statistics["cloud_percentage"],
+        "shadow_percentage": statistics["shadow_percentage"],
         "class_fractions": statistics["class_fractions"],
         "valid_pixels": statistics["valid_pixels"],
         "inference_seconds": summary["inference_seconds"],

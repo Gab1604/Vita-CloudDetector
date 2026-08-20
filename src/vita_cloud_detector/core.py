@@ -14,6 +14,7 @@ from rasterio.profiles import Profile
 
 from .config import DetectorConfig
 from .models import DetectionResult, OutputPaths
+from .postprocessing import postprocess
 
 CLASS_NAMES = {
     0: "clear",
@@ -21,6 +22,7 @@ CLASS_NAMES = {
     2: "thin_cloud",
     3: "cloud_shadow",
 }
+CLASS_IDS = {name: class_id for class_id, name in CLASS_NAMES.items()}
 
 
 def strict_valid_mask(image_rgn: np.ndarray) -> np.ndarray:
@@ -34,6 +36,7 @@ def strict_valid_mask(image_rgn: np.ndarray) -> np.ndarray:
 
 
 def class_statistics(mask: np.ndarray, valid: np.ndarray) -> dict[str, Any]:
+    """Return semantic class statistics over valid model-input pixels."""
     if mask.shape != valid.shape:
         raise ValueError("mask and valid must have the same spatial shape")
 
@@ -59,6 +62,17 @@ def class_statistics(mask: np.ndarray, valid: np.ndarray) -> dict[str, Any]:
         "cloud_only_fraction": fraction(1, 2),
         "unusable_fraction": fraction(1, 2, 3),
     }
+
+
+def scene_decision(unusable_percentage: float, config: DetectorConfig) -> str:
+    """Apply the official three-state ViTA cloud decision policy."""
+    if not np.isfinite(unusable_percentage) or not 0.0 <= unusable_percentage <= 100.0:
+        raise ValueError("unusable_percentage must be finite and between 0 and 100")
+    if unusable_percentage >= config.reject_min_unusable_percentage:
+        return "REJECT"
+    if unusable_percentage > config.process_max_unusable_percentage:
+        return "PROCESS_CLEAR_AREAS"
+    return "PROCESS"
 
 
 def _stretch_rgb(rgb: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -134,7 +148,8 @@ def run_array(
 
     image = np.asarray(image_rgn, dtype=np.float32).copy()
     valid = strict_valid_mask(image)
-    image[:, ~valid] = config.no_data_value
+    invalid = ~valid
+    image[:, invalid] = config.no_data_value
 
     start = time.perf_counter()
     prediction = predict_from_array(
@@ -163,16 +178,24 @@ def run_array(
     if unexpected.size:
         raise RuntimeError(f"Unexpected OmniCloudMask classes: {unexpected.tolist()}")
 
-    cloud_classes = mask.copy()
-    cloud_classes[~valid] = 255
+    postprocessing_config = {
+        "include_shadow_as_unusable": config.include_shadow_as_unusable,
+        "dilation_pixels": config.dilation_pixels,
+        "minimum_region_pixels": config.minimum_region_pixels,
+    }
+    unusable = postprocess(
+        semantic=mask,
+        classes=CLASS_IDS,
+        config=postprocessing_config,
+        invalid=invalid,
+    )
 
-    unusable = np.zeros(mask.shape, dtype=np.uint8)
-    unusable[valid & np.isin(mask, [1, 2, 3])] = 1
-    unusable[~valid] = 255
+    cloud_classes = mask.copy()
+    cloud_classes[invalid] = 255
 
     clear = np.zeros(mask.shape, dtype=np.uint8)
-    clear[valid & (mask == 0)] = 1
-    clear[~valid] = 255
+    clear[valid & (mask == CLASS_IDS["clear"])] = 1
+    clear[invalid] = 255
 
     valid_export = valid.astype(np.uint8)
 
@@ -197,7 +220,7 @@ def run_array(
         unusable,
         profile,
         nodata=255,
-        description="0=usable,1=cloud_or_shadow,255=nodata",
+        description="0=usable,1=unusable_cloud_shadow_or_invalid",
     )
     _write_uint8_raster(
         paths.clear_mask,
@@ -215,11 +238,36 @@ def run_array(
     )
 
     statistics = class_statistics(mask, valid)
-    decision = (
-        "discard"
-        if statistics["unusable_fraction"] >= config.unusable_threshold
-        else "keep"
+    semantic_unusable_fraction_valid = statistics["unusable_fraction"]
+    total_pixels = int(mask.size)
+    invalid_pixels = int(np.count_nonzero(invalid))
+    unusable_pixels = int(np.count_nonzero(unusable))
+    usable_pixels = total_pixels - unusable_pixels
+
+    invalid_fraction = invalid_pixels / total_pixels if total_pixels else 0.0
+    unusable_fraction = unusable_pixels / total_pixels if total_pixels else 0.0
+    usable_fraction = usable_pixels / total_pixels if total_pixels else 0.0
+
+    statistics.update(
+        {
+            "total_pixels": total_pixels,
+            "invalid_pixels": invalid_pixels,
+            "invalid_fraction": invalid_fraction,
+            "invalid_percentage": 100.0 * invalid_fraction,
+            "semantic_unusable_fraction_valid": semantic_unusable_fraction_valid,
+            "unusable_pixels": unusable_pixels,
+            "unusable_fraction": unusable_fraction,
+            "unusable_percentage": 100.0 * unusable_fraction,
+            "usable_pixels": usable_pixels,
+            "usable_fraction": usable_fraction,
+            "usable_percentage": 100.0 * usable_fraction,
+            "cloud_percentage": 100.0 * statistics["cloud_only_fraction"],
+            "shadow_percentage": 100.0
+            * statistics["class_fractions"]["cloud_shadow"],
+        }
     )
+
+    decision = scene_decision(statistics["unusable_percentage"], config)
 
     summary: dict[str, Any] = {
         "detector": "ViTA Cloud Detector",
@@ -233,8 +281,11 @@ def run_array(
         "statistics": statistics,
         "decision": decision,
         "decision_rule": {
-            "discard_when_unusable_fraction_gte": config.unusable_threshold,
+            "process_max_unusable_percentage": config.process_max_unusable_percentage,
+            "reject_min_unusable_percentage": config.reject_min_unusable_percentage,
+            "states": ["PROCESS", "PROCESS_CLEAR_AREAS", "REJECT"],
         },
+        "postprocessing": postprocessing_config,
         "inference_seconds": inference_seconds,
         "source": source_metadata or {},
         "outputs": {
@@ -252,7 +303,7 @@ def run_array(
         rgb = np.asarray(preview_rgb, dtype=np.float32).copy()
         if rgb.shape != image.shape:
             raise ValueError("preview_rgb must have shape (3, height, width)")
-        rgb[:, ~valid] = 0.0
+        rgb[:, invalid] = 0.0
         rgb_u8 = _stretch_rgb(rgb, valid)
         overlay = _make_overlay(rgb_u8, mask, valid)
         Image.fromarray(overlay).save(paths.preview)
